@@ -23,7 +23,7 @@ local RELEASES_PAGE = "https://github.com/" .. REPO .. "/releases"
 
 --- 本模块所在目录（即插件目录，含末尾斜杠）。
 local self_dir = (debug.getinfo(1, "S").source:match("^@(.*/)updater%.lua$") or "./")
-local UA = "KOReader-WordCount/1.7"
+local UA = "KOReader-WordCount/1.8"
 
 --===========================================================================
 -- 版本
@@ -228,6 +228,19 @@ function Updater.install(zip_url, new_version)
             logger.warn("WordCount updater: 安装失败 " .. tostring(err))
             info(T(_("安装失败：%1\n请手动下载覆盖。"), tostring(err)), 6)
             return
+        end
+
+        -- 解压只会覆盖同名文件，不会清理「新版里已经删掉」的文件。
+        -- v1.8 删掉了旧统计页与自建聚合库，升级用户的插件目录里会残留
+        -- 这两个文件（合计约 190 KB），这里显式删掉；删不到就当本来没有。
+        local OBSOLETE_MODULES = { "statistics_page.lua", "global_stats.lua" }
+        local removed = 0
+        for _i, name in ipairs(OBSOLETE_MODULES) do
+            local ok_del = os.remove(dest .. "/" .. name)
+            if ok_del then removed = removed + 1 end
+        end
+        if removed > 0 then
+            logger.info("WordCount updater: 清理旧模块 " .. tostring(removed) .. " 个")
         end
 
         logger.info("WordCount updater: 已更新到 " .. new_version .. " -> " .. dest)

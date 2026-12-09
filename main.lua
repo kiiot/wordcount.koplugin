@@ -23,9 +23,33 @@ local plugin_dir = (debug.getinfo(1, "S").source:match("^@(.*/)main%.lua$") or "
 local Counter = dofile(plugin_dir .. "word_count.lua")
 local PageText = dofile(plugin_dir .. "page_text.lua")
 local ReadingStats = dofile(plugin_dir .. "reading_stats.lua")
-local GlobalStats = dofile(plugin_dir .. "global_stats.lua")
-local StatisticsPage = dofile(plugin_dir .. "statistics_page.lua")
 local BookshelfIntegration = dofile(plugin_dir .. "bookshelf_integration.lua")
+-- 「阅读足迹」统计视图（阅读报告 / 日历 / 热力图 / 阅读分析）。
+-- 这四套界面来自 readingstats.koplugin（MIT，作者 seaneasysaid），
+-- 并入本插件后加了「时长 / 字数」单位切换 —— 数据仍读 KOReader 自己的
+-- statistics.sqlite3，本插件只负责把「页」折算成「字」。
+-- 用 pcall 逐个加载：任何一个视图坏了都不该拖垮字数统计本身。
+local Unit = dofile(plugin_dir .. "rs_unit.lua")
+
+-- 视图用 require 加载（它们内部也是 require("rs_unit")）；
+-- 插件目录不在 package.path 时 require 会失败，所以再退回 dofile 兜底。
+local function loadView(name)
+    local ok, mod = pcall(require, name)
+    if ok and type(mod) == "table" then return mod end
+    local ok2, mod2 = pcall(dofile, plugin_dir .. name .. ".lua")
+    if ok2 and type(mod2) == "table" then
+        package.loaded[name] = mod2
+        return mod2
+    end
+    logger.warn("WordCount: 统计视图加载失败 " .. name .. "："
+        .. tostring(mod) .. " / " .. tostring(mod2))
+    return nil
+end
+
+local RS = {}
+for _i, _name in ipairs({ "rs_report", "rs_calendar", "rs_heatmap", "rs_insights" }) do
+    RS[_name] = loadView(_name)
+end
 -- 内存探测（读 /proc）。扫描期间用它决定「块取多大」和「什么时候必须停手」。
 -- 加载失败不影响统计，只是退回固定的保守块大小。
 local ok_mem, Mem = pcall(dofile, plugin_dir .. "mem.lua")
@@ -533,14 +557,13 @@ local KEY_SAMPLED_PAGES = "word_count_sampled_pages_v1"
 -- 全局字数缓存表（24-cache-reuse）：{ [文件路径] = {count,mtime,size,at} }。
 local KEY_CACHE = "word_count_cache_v1"
 local KEY_READ_STATS = "word_count_read_stats_v1"
-local KEY_GLOBAL_STATS = "word_count_global_stats_v1"
 -- 扫描节流参数（22-progress-only：省电优先）。
 -- ⇒ 32 次 wakeup，**唤醒次数直接砍半**，而总工作量完全不变。
 local PAGES_PER_TICK = 32
 local SCAN_TICK_DELAY = 0.25
 -- 进度上报的最短时间间隔（秒）。
 local PROGRESS_REPORT_INTERVAL = 1.5
--- 阅读状态/全局统计落盘频率（每 N 次累积写一次）。攒得越大越省电，
+-- 阅读状态落盘频率（每 N 次累积写一次）。攒得越大越省电，
 -- 但突然断电丢的也越多。3 → 8 是「每本书结束时本来还会有一次 force_flush」
 local READ_FLUSH_EVERY = 8
 
@@ -1097,24 +1120,6 @@ local function readLimits()
     return min_sec, max_sec
 end
 
-local function countReadPages(state)
-    local count = 0
-    for _i, seconds in pairs(state and state.page_seconds or {}) do
-        if (tonumber(seconds) or 0) > 0 then count = count + 1 end
-    end
-    return count
-end
-
--- KOReader 把高亮 / 书签 / 笔记统一存在 sidecar 的 "annotations" 里，
--- 每条带 datetime 字段。这里只关心条数，用来算「记录笔记」。
-local function countAnnotations(settings)
-    if not settings or type(settings.readSetting) ~= "function" then return nil end
-    local ok, annotations = pcall(settings.readSetting, settings, "annotations")
-    if not ok then return nil end
-    if type(annotations) ~= "table" then return 0 end
-    return #annotations
-end
-
 function WordCount:init()
     -- 诊断打点：确认设备上加载的是哪一版、以及 Bookshelf 钩子装没装上。
     -- 用 logger.info（会落进 crash.log），便于出问题时直接对日志。
@@ -1513,8 +1518,12 @@ function WordCount:addToMainMenu(menu_items)
                 callback = function() self:enableBookshelfIntegration() end,
             },
             {
-                text = _("打开阅读统计页面"),
-                callback = function() self:showStatisticsDashboard() end,
+                -- 「阅读足迹」：阅读报告 / 日历 / 热力图 / 阅读分析四套视图，
+                -- 单位可在「时长 / 字数」之间整体切换（本插件的核心增补）。
+                text_func = function()
+                    return T(_("阅读足迹（%1）"), Unit.isWords() and _("字数") or _("时长"))
+                end,
+                sub_item_table_func = function() return self:readingFootprintSubMenu() end,
             },
             {
                 -- 显式点「统计全书字数」= 用户明确要求**现在重新统计一次**。
@@ -2340,29 +2349,6 @@ function WordCount:sourcePolicySubMenu()
     return items
 end
 
-function WordCount:_globalStore()
-    if self._global_stats then return self._global_stats end
-    local saved = G_reader_settings and G_reader_settings:readSetting(KEY_GLOBAL_STATS)
-    self._global_stats = GlobalStats.normalize(saved)
-    -- 数据版本号 —— 统计页的结果缓存（见 statistics_page 的 statMemoKey）
-    -- 用它做失效判据：只要 store 有新写入就 +1，缓存自动作废。
-    self._global_stats_rev = self._global_stats_rev or 0
-    return self._global_stats
-end
-
-function WordCount:_saveGlobalStats(force_flush)
-    if not G_reader_settings or not self._global_stats then return end
-    self._global_stats_flush_count = (self._global_stats_flush_count or 0) + 1
-    if force_flush or self._global_stats_flush_count >= READ_FLUSH_EVERY then
-        -- 全局统计同样可能包含大量按天/按书明细；避免每次翻页都重序列化。
-        G_reader_settings:saveSetting(KEY_GLOBAL_STATS, self._global_stats)
-        G_reader_settings:flush()
-        -- 写完就让统计结果缓存失效（统计页下次打开/重建会重算一次）。
-        self._global_stats_rev = (self._global_stats_rev or 0) + 1
-        self._global_stats_flush_count = 0
-    end
-end
-
 -- `_bookInfo` 加了**实例缓存**。
 local function cachedDocSettings(self, path)
     if type(path) ~= "string" or path == "" then return nil end
@@ -2417,94 +2403,26 @@ function WordCount:_bookInfo(doc, total_units_override)
             settings:readSetting(KEY_COUNT_CHAR), true)
         -- valueFor 在当前口径缺字段时返回 nil → 这本还没按该口径统计过
     end
-    -- 调用方明确给了全书字数（例如来自全局缓存）就用它 ——
-    -- 「重置设置」后 DocSettings 里的 KEY_COUNT 可能已被清掉，
-    -- 但全局缓存 KEY_CACHE 里还有，这时必须以缓存值为准。
+    -- 调用方显式给定全书字数时以它为准 —— 「重置设置」后 DocSettings 里的
+    -- KEY_COUNT 可能已被清掉，但调用方手里还攥着刚算出来／缓存里的数。
     total_units = tonumber(total_units_override) or total_units
-    return { path = path, title = tostring(title), status = summary.status or "reading",
-        total_units = total_units, date = GlobalStats.dateKey(os.time()) }
+    return { path = path, title = tostring(title), total_units = total_units }
 end
 
--- `force_flush` 参数化。
-function WordCount:_syncGlobalBook(state, new_page, book_path, total_units_override, force_flush)
+-- 把最新的全书字数同步进阅读状态，并重算一次 —— 守住「已读 ≤ 全书」这条钳制。
+-- v1.8 起统计界面读 KOReader 自己的 statistics.sqlite3，本插件不再自建
+-- 跨书聚合库（原 word_count_global_stats_v1 已停写），所以这里只剩这一件事。
+function WordCount:_syncBookTotals(state, book_path, total_units_override)
     if not state then return end
     local info = self:_bookInfo(book_path and { file = book_path } or nil, total_units_override)
-    if type(info.path) ~= "string" or info.path == "" then return end
-    -- 顺手把最新的全书字数同步进阅读状态，
-    -- 并重算一次 —— 让「已读 ≤ 全书」的钳制在**写进全局统计之前**生效，
-    -- 否则虚高的 read_units 会先被 upsert 进 KEY_GLOBAL_STATS 固化下来。
     if tonumber(info.total_units) and tonumber(info.total_units) > 0 then
         state.total_units = tonumber(info.total_units)
         ReadingStats.recompute(state)
     end
-    GlobalStats.upsertBook(self:_globalStore(), {
-        path = info.path, title = info.title, status = info.status,
-        total_units = info.total_units,
-        read_units = tonumber(state.read_units) or 0,
-        read_seconds = tonumber(state.read_seconds) or 0,
-        read_pages = countReadPages(state), date = info.date, new_page = new_page == true,
-    })
-    self:_saveGlobalStats(force_flush == true)
 end
 
--- 缓存命中时**补写全局聚合**。
--- ⇒ 表现就是：字数明明在（所以显示「读取缓存」），
--- 但阅读统计总览里这本书依旧是 0（聚合里没有这条）。
-function WordCount:_resyncBookFromCache(path, cached_count)
-    if type(path) ~= "string" or path == "" then return false end
-    local settings = cachedDocSettings(self, path)
-    local state = nil
-    if settings and type(settings.readSetting) == "function" then
-        local ok, st = pcall(settings.readSetting, settings, KEY_READ_STATS)
-        if ok and type(st) == "table" then state = st end
-    end
-    -- 没有阅读状态：构造一个最小 state（只有字数，时长/已读为 0），
-    -- 这样至少「全书字数」这一项能回到总览里。
-    if not state then state = { read_units = 0, read_seconds = 0 } end
-    -- 主动把**缓存里的全书字数**传进去：重置后 DocSettings 的 KEY_COUNT
-    -- 可能已被清掉，不能指望 _bookInfo 自己从 DocSettings 读到。
-    local ok2, err = pcall(self._syncGlobalBook, self, state, false, path,
-        tonumber(cached_count), true)
-    if not ok2 then
-        logger.warn("WordCount: resync global book from cache failed: " .. tostring(err))
-        return false
-    end
-    return true
-end
-
--- 「记录笔记」的采集：KOReader 的标注是每本书一个数组，我们只记增量。
-function WordCount:_syncNotes(force_flush)
-    local doc = self.ui and self.ui.document
-    local settings = self.ui and self.ui.doc_settings
-    if not doc or not settings then return end
-    local path = doc.file
-    if type(path) ~= "string" or path == "" then return end
-    local count = countAnnotations(settings)
-    if count == nil then return end
-
-    self._notes_seen = self._notes_seen or {}
-    local previous = self._notes_seen[path]
-    if previous == count then return end
-    self._notes_seen[path] = count
-
-    local info = self:_bookInfo(doc)
-    local store = self:_globalStore()
-    if previous == nil or count < previous then
-        -- 首次见到这本书（写存量），或用户删掉了标注（只回写存量）
-        GlobalStats.setBookNotes(store, {
-            path = info.path, title = info.title, status = info.status,
-            total_units = info.total_units, notes = count, date = info.date,
-        })
-    else
-        GlobalStats.recordNotes(store, {
-            path = info.path, title = info.title, status = info.status,
-            total_units = info.total_units,
-            timestamp = os.time(), date = GlobalStats.dateKey(os.time()),
-            notes = count - previous, total_notes = count,
-        })
-    end
-    self:_saveGlobalStats(force_flush)
-end
+-- 「记录笔记」相关采集（countAnnotations / _syncNotes）已随自建聚合库一起删除：
+-- 统计界面现在直接读 KOReader 自己的 statistics.sqlite3，笔记数由那边的库负责。
 
 -- 页 key 的**廉价版**。
 -- ⇒ 手感发涩、翻页掉帧。
@@ -2739,30 +2657,13 @@ function WordCount:_finishPageTimer(force_flush, skip_extract)
         if not skip_extract then
             units = self:_getPageUnits(active.doc, active.page, precise_key, precise_key)
         end
-        local accepted, new_page, added_seconds = ReadingStats.addPageVisit(
+        ReadingStats.addPageVisit(
             self._read_state, precise_key, units, elapsed, min_sec, max_sec)
+        -- v1.8：阅读足迹改读 KOReader 自己的 statistics.sqlite3，
+        -- 本插件不再在这里额外累积一份跨书聚合（旧 KEY_GLOBAL_STATS 已停写）。
         self:_saveReadState(force_flush)
-        if accepted then
-            local timestamp = os.time()
-            local info = self:_bookInfo(active.doc)
-            GlobalStats.recordVisit(self:_globalStore(), {
-                path = info.path, title = info.title, status = info.status,
-                total_units = info.total_units,
-                read_units = tonumber(self._read_state.read_units) or 0,
-                read_seconds = tonumber(self._read_state.read_seconds) or 0,
-                read_pages = countReadPages(self._read_state),
-                timestamp = timestamp, date = GlobalStats.dateKey(timestamp),
-                hour = tonumber(os.date("%H", timestamp)), seconds = added_seconds,
-                new_page = new_page, new_units = new_page and units or 0,
-            })
-            self:_saveGlobalStats(force_flush)
-            self:_syncNotes(force_flush)
-        end
     elseif force_flush and self._read_state then
-        -- 这里补上 `_saveGlobalStats(true)`。
         self:_saveReadState(true)
-        self:_syncNotes(true)
-        self:_saveGlobalStats(true)
     end
 end
 
@@ -2819,8 +2720,7 @@ function WordCount:onReaderReady(_config)
         if not self.ui or not self.ui.document then return end
         if self.ui.document.file ~= path then return end
         local state = self:_ensureReadState(self.ui.document, path, pageCount(self.ui.document))
-        self:_syncGlobalBook(state, false)
-        self:_syncNotes(false)
+        self:_syncBookTotals(state)
     end)
 end
 
@@ -2864,42 +2764,153 @@ function WordCount:onDocumentPartiallyRerendered(first_partial_rerender)
         .. "page accounting stopped for this document")
 end
 
--- 打开阅读统计页面。
-function WordCount:showStatisticsDashboard(period, anchor, metric)
-    local doc = self.ui and self.ui.document
-    if doc and doc.file and not self._stat_open_pending then
-        local count = readCachedCount(doc.file,
-            self.ui and self.ui.doc_settings)
-        if not count then
-            -- 当前书从没统计过：先扫一次（带进度条），扫完自动开统计页。
-            logger.info("WordCount: statistics opened but current book has no count → scan first")
-            self._stat_open_pending = { period = period, anchor = anchor, metric = metric }
-            local started = self:startCountFromMenu(false)
-            if started then
-                -- 扫描是异步的；收尾处会调 _maybeOpenStatisticsAfterScan()。
-                return nil
-            end
-            -- 起不来（例如已有任务在跑）就别卡住，直接开页
-            self._stat_open_pending = nil
-        else
-            -- 字数在缓存里（所以不会起扫描）——
-            -- 但「重置设置」可能把**聚合统计**清掉了，导致总览里这本书是 0。
-            self:_resyncBookFromCache(doc.file, count)
-        end
+-- ==================== 「阅读足迹」菜单 ====================
+--
+-- 四套视图来自 readingstats.koplugin（MIT），在此之上加了「时长 / 字数」单位切换：
+--   · 时长：原插件的行为，读 statistics.sqlite3 的 duration 秒数
+--   · 字数：同样一次查询，但把每行折算成「这本书的每页字数」，与读速无关
+-- 切换只影响取数的聚合表达式和格式化，视图布局一行都没动。
+
+--- 视图打开前先把内置 statistics 插件的数据落库。
+--- 它写库是异步的（onCloseWidget / 定时器），刚读完一本书立刻进来会看不到。
+local function flushStatistics(ui)
+    if ui and ui.statistics and type(ui.statistics.insertDB) == "function" then
+        pcall(function() ui.statistics:insertDB() end)
     end
-    return StatisticsPage.show(self, period, anchor, metric)
 end
 
--- 扫描收尾后，如果这次扫描是为了「打开统计页」而起的，就把页打开。
--- 由 startCount 的收尾分支调用（见 step 里 result 之后）。
-function WordCount:_maybeOpenStatisticsAfterScan()
-    local pending = self._stat_open_pending
-    if not pending then return end
-    self._stat_open_pending = nil
-    UIManager:scheduleIn(0.4, function()
-        StatisticsPage.show(self, pending.period, pending.anchor, pending.metric)
-    end)
+function WordCount:readingFootprintSubMenu()
+    local items = {}
+
+    local function openView(label, fn)
+        return function()
+            flushStatistics(self.ui)
+            local ok, err = pcall(fn, self.ui)
+            if not ok then
+                logger.err("WordCount: 打开「" .. label .. "」失败：" .. tostring(err))
+                notifyUser(T(_("打开「%1」失败：%2"), label, tostring(err)), 5)
+            end
+        end
+    end
+
+    if RS.rs_report then
+        items[#items + 1] = {
+            text = _("阅读报告"),
+            desc = _("周 / 月 / 年 / 总四种周期：概览、趋势柱图、读书排行、时段偏好。"),
+            callback = openView(_("阅读报告"), function(ui)
+                RS.rs_report.show(ui, "month", nil)
+            end),
+        }
+    end
+    if RS.rs_calendar then
+        items[#items + 1] = {
+            text = _("日历阅读统计"),
+            desc = _("月历每天一格，点某天看当天读了哪些书。"),
+            callback = openView(_("日历阅读统计"), function()
+                RS.rs_calendar.show()
+            end),
+        }
+    end
+    if RS.rs_heatmap then
+        items[#items + 1] = {
+            text = _("阅读热力图"),
+            desc = _("近 26 周每天一格（GitHub 风格），配每周折线与图例。"),
+            callback = openView(_("阅读热力图"), function()
+                RS.rs_heatmap.show()
+            end),
+        }
+    end
+    if RS.rs_insights then
+        items[#items + 1] = {
+            text = _("阅读分析"),
+            desc = _("按年汇总：连续阅读、年度总量、12 个月柱状，可下钻书籍排行。"),
+            callback = openView(_("阅读分析"), function(ui)
+                RS.rs_insights.show(ui)
+            end),
+        }
+    end
+
+    -- ---- 统计单位 ----
+    items[#items + 1] = {
+        text_func = function()
+            return T(_("统计单位：%1"), Unit.isWords() and _("字数") or _("时长"))
+        end,
+        sub_item_table = {
+            {
+                text = _("时长"),
+                desc = _("和原版阅读足迹一致：读了多少小时多少分钟。"),
+                radio = true,
+                checked_func = function() return not Unit.isWords() end,
+                callback = function()
+                    Unit.setMode("time")
+                    notifyUser(_("已切换到「时长」"), 2)
+                end,
+                keep_menu_open = true,
+            },
+            {
+                text = _("字数"),
+                desc = _("把读过的页数折算成字数：每本书按「全书字数 ÷ 该书页数」换算，"
+                    .. "与阅读快慢无关。字数口径跟随上面的「字数口径」设置。"),
+                radio = true,
+                checked_func = function() return Unit.isWords() end,
+                callback = function()
+                    Unit.setMode("words")
+                    -- 阅读分析的缓存里存的是秒，切了单位必须作废
+                    if RS.rs_insights and RS.rs_insights.resetCache then
+                        pcall(RS.rs_insights.resetCache)
+                    end
+                    notifyUser(_("已切换到「字数」"), 2)
+                end,
+                keep_menu_open = true,
+            },
+        },
+    }
+
+    items[#items + 1] = {
+        text = _("字数折算情况"),
+        desc = _("看有多少本书能对上统计库（对不上的书按平均每页字数估算）。"),
+        callback = function()
+            local msg
+            if not Unit.isWords() then
+                msg = _("当前用的是「时长」，字数折算未启用。\n"
+                    .. "切到「字数」后，这里会显示每页字数的匹配情况。")
+            else
+                msg = T(_("每页字数索引：%1"), Unit.describeIndex())
+                    .. "\n\n"
+                    .. _("· 匹配上的书：用这本书自己的「全书字数 ÷ 页数」\n"
+                        .. "· 没统计过字数的书：按所有已统计书的加权平均估算\n"
+                        .. "· 书对不上时先用「统计全书字数」扫一遍")
+            end
+            notifyUser(msg, 9)
+        end,
+        keep_menu_open = true,
+    }
+
+    items[#items + 1] = {
+        text = _("关于阅读足迹"),
+        callback = function()
+            notifyUser(_("阅读足迹（已并入字数统计插件）\n\n"
+                .. "四套统计视图来自 readingstats.koplugin\n"
+                .. "作者 seaneasysaid · MIT 协议\n\n"
+                .. "数据来源：KOReader 自带 statistics.sqlite3\n"
+                .. "本插件只增加「时长 / 字数」单位切换与字数折算，\n"
+                .. "不接管阅读器统计逻辑、不改阅读界面。"), 8)
+        end,
+        keep_menu_open = true,
+    }
+
+    if #items == 0 then
+        items[1] = {
+            text = _("统计视图加载失败，请检查插件文件是否完整"),
+            callback = function() end,
+        }
+    end
+    return items
 end
+
+-- v1.8：旧版单页统计界面（showStatisticsDashboard / _maybeOpenStatisticsAfterScan /
+-- statistics_page.lua）已整块移除。统计入口改为 readingFootprintSubMenu 的四张视图，
+-- 它们直接读 KOReader 自己的 statistics.sqlite3，不需要「先扫一遍当前书再开页」。
 
 function WordCount:showSavedStats()
     local settings = self.ui.doc_settings
@@ -3035,9 +3046,6 @@ function WordCount:cancelCount()
     self._batch = nil
     -- 取消也要把 GC 恢复默认（扫描期间被调成了激进模式）
     Mem.endScan()
-    -- 用户取消扫描时，也把「扫完自动开统计页」的挂起请求清掉，
-    -- 否则取消后统计页还会突然弹出来。
-    self._stat_open_pending = nil
     notifyUser(_("全书字数统计已取消"))
 end
 
@@ -3056,9 +3064,6 @@ function WordCount:startCountFromMenu(force_rescan)
         if count then
             logger.info("WordCount: cache HIT for " .. tostring(path)
                 .. " count=" .. tostring(count) .. " → skip scan")
-            -- 命中缓存也要把这本书补进**聚合统计**，
-            -- 否则「重置设置」后总览里这本书一直是 0（用户报的 bug）。
-            self:_resyncBookFromCache(path, count)
             notifyCached(path, count, cached_settings, cached_estimated)
             return false       -- ★ 36：没起扫描 → false（调用方据此决定要不要等）
         end
@@ -3115,8 +3120,6 @@ function WordCount:startCountForPath(path, force_rescan)
         if count then
             logger.info("WordCount: cache HIT for " .. tostring(path)
                 .. " count=" .. tostring(count) .. " → skip scan")
-            -- 同上 —— Bookshelf 点单本命中缓存时也补写聚合。
-            self:_resyncBookFromCache(path, count)
             notifyCached(path, count, cached_settings, cached_estimated)
             return
         end
@@ -4225,7 +4228,7 @@ function WordCount:startCount(doc_override, path_override, batch_mode, preparing
         self._scan_path = path
         -- 扫描收尾立刻落盘（force_flush=true）——用户扫完就等着看
         -- 总览数字，不能让它卡在「第 8 次才写」的批次里。
-        self:_syncGlobalBook(read_state, false, path, nil, true)
+        self:_syncBookTotals(read_state, path)
         self._scan_path = nil
         if self:_batchAlive(job) then job.batch.completed = job.batch.completed + 1 end
         -- 是否处于「一个批次里」要看 self._batch，而不是 batch_mode 参数：
@@ -4294,10 +4297,6 @@ function WordCount:startCount(doc_override, path_override, batch_mode, preparing
             end
         end
         if batch_mode and in_batch then self:_startNextBatch() end
-        -- 如果这次扫描是「打开阅读统计」时顺带起的（当前书没数据），
-        -- 扫完就把统计页打开 —— 这就是用户要的「打开时有扫描 → 显示进度条 →
-        -- 扫完看到数字」。
-        self:_maybeOpenStatisticsAfterScan()
     end
 
     UIManager:scheduleIn(SCAN_TICK_DELAY, step)
@@ -4311,13 +4310,10 @@ function WordCount:onCloseDocument()
     end
     self:_finishPageTimer(true)
     if self._read_dirty then self:_saveReadState(true) end
-    self:_syncNotes(true)
-    self:_saveGlobalStats(true)
     self._read_state = nil
     self._read_settings = nil
     self._read_doc_path = nil
     self._read_page_count = nil
-    self._notes_seen = nil
 end
 
 return WordCount

@@ -35,7 +35,7 @@ end
 
 local TOKEN_NAMES = { "word_count_read", "word_speed", "word_count" }
 
--- 千分位。与 statistics_page.lua:groupDigits 同一份实现。
+-- 千分位。本插件里唯一一份实现（旧 statistics_page 已随 v1.8 删除）。
 local function groupDigits(n)
     local reversed = tostring(n):reverse():gsub("(%d%d%d)", "%1,"):reverse()
     return (reversed:gsub("^,", ""))
@@ -51,13 +51,12 @@ local function normalizeUnitMode(mode)
 end
 
 -- 把字数格式化成带单位的字符串。
--- ⚠ 改这里时务必同步 statistics_page.lua:formatCount —— 两处是同一份规则。
 local function formatUnits(value)
     local n = math.max(0, math.floor(tonumber(value) or 0))
     local mode = G_reader_settings and G_reader_settings:readSetting("word_count_unit_format") or "auto"
     mode = normalizeUnitMode(mode)
 
-    -- 与 statistics_page.formatCount 一一对应：
+    -- 与阅读器里的字数显示保持同一套规则：
     -- 1) full        → 完整数字（带千分位）
     if mode == "full" then
         return groupDigits(n)
